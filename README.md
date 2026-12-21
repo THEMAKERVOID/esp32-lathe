@@ -16,7 +16,9 @@ An open-source **Electronic Lead Screw (ELS)** controller for manual lathes, bui
 - **Angular divider** — real-time angle readout from encoder
 - **Dual input** — XPT2046 resistive touchscreen (debounced) and 4 physical buttons
 - **Dark mode UI** — Figma-designed dark interface with Orbitron bitmap fonts
-- **EEPROM persistence** — motor direction, lead screw pitch, and dark mode saved across power cycles
+- **Metric & imperial lead screws** — lead screw pitch set to 0.001 mm (e.g. 1/4" = 6.350 mm, 8 TPI = 3.175 mm)
+- **Servo reduction** — pulley/gear ratio between servo and lead screw from 1.0:1 to 10.0:1
+- **EEPROM persistence** — motor direction, lead screw pitch, servo ratio, and dark mode saved across power cycles
 - **Dual-core architecture** — UI on Core0, servo synchronization on Core1 (FreeRTOS)
 - **Bresenham pulse algorithm** — precise stepper pulse generation without floating-point drift
 
@@ -72,7 +74,8 @@ An open-source **Electronic Lead Screw (ELS)** controller for manual lathes, bui
 | Divider | Real-time angular position |
 | Menu Overlay | Navigation hub |
 | Config — Direction | CW / CCW motor direction |
-| Config — Lead Screw Pitch | 1–10 mm digit selector |
+| Config — Lead Screw Pitch | X.XXX mm digit selector (0.001–9.999 mm) |
+| Config — Servo Ratio | XX.X : 1 digit selector (1.0–10.0 : 1) |
 | Interface | Dark mode toggle |
 | Info | Firmware version and credits |
 
@@ -145,12 +148,14 @@ esp32-lathe/
 The encoder mounted on the lathe spindle generates quadrature pulses (1440 p/rev). Core1 runs a high-priority FreeRTOS task that reads the encoder count and computes stepper pulses using a **Bresenham integer accumulator**:
 
 ```
-accumulator += |encoderDelta| × (desiredPitch × 100)
-pulsesToSend  = accumulator / (leadScrewPitch × 100)
-accumulator  %= (leadScrewPitch × 100)
+pulses per count = desiredPitch × servoRatio / leadScrewPitch   (exact integer fraction num / den)
+
+accumulator  += |encoderDelta| × num
+pulsesToSend  = accumulator / den
+accumulator  -= pulsesToSend × den
 ```
 
-This produces exact pulse ratios without floating-point error accumulation, enabling accurate thread cutting and feed synchronization.
+Pitches are stored as whole micrometres and imperial threads as an exact `25.4 / TPI` fraction, so the ratio is exact for metric and imperial threads and lead screws alike. This produces exact pulse ratios without floating-point error accumulation, enabling accurate thread cutting and feed synchronization.
 
 ---
 
