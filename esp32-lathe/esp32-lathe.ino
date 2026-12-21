@@ -43,9 +43,12 @@ XPT2046_Touchscreen touch(TOUCH_CS, TOUCH_IRQ);
 
 #define EEPROM_MAGIC_ADDR 0
 #define EEPROM_DIRECTION_ADDR 1
-#define EEPROM_LEADSCREW_ADDR 2
+#define EEPROM_LEADSCREW_ADDR 2      // Legacy (layout 0xAC): integer mm, 1..10 — read only for migration
 #define EEPROM_DARKMODE_ADDR 3
-#define EEPROM_MAGIC_VALUE 0xAC  // Bumped to force re-init after adding darkMode
+#define EEPROM_LEADSCREW_UM_ADDR 4   // uint16_t, little-endian (bytes 4-5): lead screw pitch in µm
+#define EEPROM_GEAR_ADDR 6           // uint8_t: servo:leadscrew reduction ×10 (10 = 1.0:1)
+#define EEPROM_MAGIC_LEGACY 0xAC     // Layout with integer-mm lead screw pitch, no gear ratio
+#define EEPROM_MAGIC_VALUE 0xAD      // Bumped: µm lead screw pitch + gear ratio
 
 constexpr int QUAD = 1440;
 constexpr float LEAD = 3.0f;
@@ -65,16 +68,32 @@ const float roscas[] = {0.20f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f, 1.00f,
                          1.25f, 1.50f, 1.75f, 2.00f, 2.50f, 3.00f, 3.50f, 4.00f};
 const int NUM_ROS = 16;
 
-// Imperial thread pitches — TPI values and their mm equivalents
+// Imperial thread pitches — TPI values (display)
 const float tpi_vals[]        = {8, 9, 9.5f, 10, 11, 12, 14, 16, 18, 19,
                                   20, 22, 24, 28, 32, 36, 38, 40, 44, 48, 56};
-const float roscas_imperial[] = {25.4f/8,  25.4f/9,  25.4f/9.5f, 25.4f/10, 25.4f/11,
-                                  25.4f/12, 25.4f/14, 25.4f/16,   25.4f/18, 25.4f/19,
-                                  25.4f/20, 25.4f/22, 25.4f/24,   25.4f/28, 25.4f/32,
-                                  25.4f/36, 25.4f/38, 25.4f/40,   25.4f/44, 25.4f/48,
-                                  25.4f/56};
 const int NUM_ROS_IMP = 21;
 constexpr int ROSCA_PAGE_SIZE = 6;  // items per page (2×3 grid)
+
+// Exact integer mirrors of the tables above — used ONLY by the Core1 motion loop.
+// Metric pitches/feeds in µm (exact). Imperial as TPI×10 so pitch = 25400/TPI×10 µm is an exact
+// fraction (handles 9.5 TPI). Rounding these to 0.01 mm caused up to 0.8% pitch error (56 TPI).
+const uint16_t avances_um[] = {70, 100, 130, 180, 250};
+const uint16_t roscas_um[]  = {200, 300, 400, 500, 600, 700, 800, 1000,
+                               1250, 1500, 1750, 2000, 2500, 3000, 3500, 4000};
+const uint16_t tpi_x10[]    = {80, 90, 95, 100, 110, 120, 140, 160, 180, 190,
+                               200, 220, 240, 280, 320, 360, 380, 400, 440, 480, 560};
+static_assert(sizeof(avances_um) / sizeof(avances_um[0]) == NUM_AV,      "avances_um size");
+static_assert(sizeof(roscas_um)  / sizeof(roscas_um[0])  == NUM_ROS,     "roscas_um size");
+static_assert(sizeof(tpi_x10)    / sizeof(tpi_x10[0])    == NUM_ROS_IMP, "tpi_x10 size");
+
+// Lead screw pitch: µm, edited as X.XXX mm (4 digits)
+constexpr uint16_t LEADSCREW_UM_MIN = 1;      // 0.001 mm
+constexpr uint16_t LEADSCREW_UM_MAX = 9999;   // 9.999 mm
+constexpr uint16_t LEADSCREW_UM_DEF = 3000;   // 3.000 mm
+// Servo reduction (servo turns per lead screw turn) ×10, edited as XX.X : 1 (3 digits)
+constexpr uint8_t  GEAR_X10_MIN = 10;         // 1.0 : 1
+constexpr uint8_t  GEAR_X10_MAX = 100;        // 10.0 : 1
+constexpr uint8_t  GEAR_X10_DEF = 10;
 
 // UI color palette (Figma Dark Mode)
 constexpr uint16_t C_BG     = 0x18E4;  // #1F1F21 background (canvas)
@@ -91,7 +110,7 @@ enum class AppState : uint8_t {
   SPLASH,
   MAIN_MENU, AVANCE_MODE, AVANCE_SELECT, ROSCADO_MODE,
   ROSCA_SELECT, THREAD_UNIT_SWITCH, DIVISOR_MODE,
-  CONFIG_MENU, CONFIG_DIRECTION, CONFIG_RATIO,
+  CONFIG_MENU, CONFIG_DIRECTION, CONFIG_PITCH, CONFIG_GEAR,
   MENU_OVERLAY, INFO_SCREEN, INTERFACE_SCREEN
 };
 
@@ -99,15 +118,28 @@ enum class ButtonEvent : uint8_t { NONE, PRESSED };
 
 struct Config {
   bool cwDirection;
-  uint8_t leadScrewPitch;
+  uint16_t leadScrewUm;   // lead screw pitch in µm (6.350 mm → 6350)
+  uint8_t  gearX10;       // servo:leadscrew reduction ×10 (2.5:1 → 25)
   bool darkMode;
-  Config() : cwDirection(true), leadScrewPitch(3), darkMode(true) {}
+  Config() : cwDirection(true), leadScrewUm(LEADSCREW_UM_DEF), gearX10(GEAR_X10_DEF), darkMode(true) {}
   void load() {
-    if(EEPROM.read(EEPROM_MAGIC_ADDR) == EEPROM_MAGIC_VALUE) {
+    uint8_t magic = EEPROM.read(EEPROM_MAGIC_ADDR);
+    if(magic == EEPROM_MAGIC_VALUE) {
       cwDirection = EEPROM.read(EEPROM_DIRECTION_ADDR);
-      leadScrewPitch = EEPROM.read(EEPROM_LEADSCREW_ADDR);
-      if(leadScrewPitch < 1 || leadScrewPitch > 10) leadScrewPitch = 3;
-      darkMode = EEPROM.read(EEPROM_DARKMODE_ADDR);
+      leadScrewUm = (uint16_t)EEPROM.read(EEPROM_LEADSCREW_UM_ADDR)
+                  | ((uint16_t)EEPROM.read(EEPROM_LEADSCREW_UM_ADDR + 1) << 8);
+      gearX10     = EEPROM.read(EEPROM_GEAR_ADDR);
+      darkMode    = EEPROM.read(EEPROM_DARKMODE_ADDR);
+      if(leadScrewUm < LEADSCREW_UM_MIN || leadScrewUm > LEADSCREW_UM_MAX) leadScrewUm = LEADSCREW_UM_DEF;
+      if(gearX10 < GEAR_X10_MIN || gearX10 > GEAR_X10_MAX) gearX10 = GEAR_X10_DEF;
+    } else if(magic == EEPROM_MAGIC_LEGACY) {
+      // Migrate old layout: integer-mm pitch → µm, gear ratio defaults to 1.0:1
+      cwDirection = EEPROM.read(EEPROM_DIRECTION_ADDR);
+      uint8_t oldMm = EEPROM.read(EEPROM_LEADSCREW_ADDR);
+      leadScrewUm = (oldMm >= 1 && oldMm <= 9) ? (uint16_t)oldMm * 1000 : LEADSCREW_UM_DEF;
+      gearX10     = GEAR_X10_DEF;
+      darkMode    = EEPROM.read(EEPROM_DARKMODE_ADDR);
+      save();
     } else {
       save();
     }
@@ -115,11 +147,69 @@ struct Config {
   void save() {
     EEPROM.write(EEPROM_MAGIC_ADDR, EEPROM_MAGIC_VALUE);
     EEPROM.write(EEPROM_DIRECTION_ADDR, cwDirection);
-    EEPROM.write(EEPROM_LEADSCREW_ADDR, leadScrewPitch);
     EEPROM.write(EEPROM_DARKMODE_ADDR, darkMode);
+    EEPROM.write(EEPROM_LEADSCREW_UM_ADDR,     leadScrewUm & 0xFF);
+    EEPROM.write(EEPROM_LEADSCREW_UM_ADDR + 1, leadScrewUm >> 8);
+    EEPROM.write(EEPROM_GEAR_ADDR, gearX10);
     EEPROM.commit();
   }
 };
+
+// ===== Numeric digit editor (CONF/LEAD SCREW PITCH, CONF/SERVO RATIO) =====
+// Shared geometry for drawing AND touch hit-testing — keep both in sync through digitBoxX().
+constexpr int CONFIG_ITEMS    = 3;    // DIRECTION / LEAD SCREW PITCH / SERVO RATIO
+// Vertical stack: up arrow 46–76 | box 84–139 | down arrow 147–177 | Back/Ok from 182.
+// (The original 88/65 layout would put the right-most box's down arrow over Back/Ok.)
+constexpr int DIG_W           = 50;   // digit box (was 80×65 with 2 digits)
+constexpr int DIG_H           = 55;
+constexpr int DIG_Y           = 84;
+constexpr int DIG_GAP         = 8;
+constexpr int DIG_POINT_W     = 14;   // slot for the decimal point
+constexpr int DIG_SUFFIX_W    = 46;   // slot for ":1"
+constexpr int DIG_STEP_UP_Y   = DIG_Y - 8 - 30;      // 46  — 8px above box top
+constexpr int DIG_STEP_DOWN_Y = DIG_Y + DIG_H + 8;   // 147 — 8px below box bottom
+
+struct DigitEditor {
+  uint8_t     digits;       // number of digit boxes
+  uint8_t     pointAfter;   // decimal point sits after this box index
+  const char* suffix;       // text after the last box, or nullptr
+  uint8_t     maxDigit[4];  // highest value allowed per box (wraps 0..max)
+  uint16_t    minVal, maxVal;
+};
+// 0.001 – 9.999 mm  →  [X].[X][X][X]
+const DigitEditor PITCH_EDITOR = {4, 0, nullptr, {9, 9, 9, 9}, LEADSCREW_UM_MIN, LEADSCREW_UM_MAX};
+// 1.0 – 10.0 : 1     →  [X][X].[X] :1   (tens box only 0–1)
+const DigitEditor GEAR_EDITOR  = {3, 1, ":1",    {1, 9, 9, 0}, GEAR_X10_MIN,     GEAR_X10_MAX};
+
+// Left x of digit box i — whole group (boxes + point + suffix) centered on the 320px screen
+int digitBoxX(const DigitEditor& ed, int i){
+  int total = ed.digits * DIG_W + (ed.digits - 1) * DIG_GAP + DIG_POINT_W + DIG_GAP
+            + (ed.suffix ? DIG_GAP + DIG_SUFFIX_W : 0);
+  int x = (320 - total) / 2 + i * (DIG_W + DIG_GAP);
+  if(i > ed.pointAfter) x += DIG_POINT_W + DIG_GAP;
+  return x;
+}
+
+uint32_t digitPow10(int e){ uint32_t p = 1; while(e-- > 0) p *= 10; return p; }
+
+// Digit at box pos (0 = most significant) of an n-digit value
+uint8_t digitOf(uint32_t value, int pos, int n){
+  return (value / digitPow10(n - 1 - pos)) % 10;
+}
+
+// Step the digit at box pos by ±1 (wrapping 0..maxDigit), then clamp to [minVal, maxVal]
+uint32_t stepDigit(const DigitEditor& ed, uint32_t value, int pos, int delta){
+  uint32_t p = digitPow10(ed.digits - 1 - pos);
+  int d   = digitOf(value, pos, ed.digits);
+  int top = ed.maxDigit[pos];
+  d += delta;
+  if(d > top) d = 0;
+  if(d < 0)   d = top;
+  value = value - digitOf(value, pos, ed.digits) * p + (uint32_t)d * p;
+  if(value < ed.minVal) value = ed.minVal;
+  if(value > ed.maxVal) value = ed.maxVal;
+  return value;
+}
 
 class Button {
 private:
@@ -255,13 +345,13 @@ public:
     // Button-Menu — ON (still inside menu)
     tft.drawRGBBitmap(BTN_MENU_X, BTN_MENU_Y, btn_menu_on, BTN_MENU_W, BTN_MENU_H);
 
-    // Config options — Figma: x=80, w=240, h=25, y=65/100, Orbitron 8pt right-aligned
-    const char* items[2] = {"DIRECTION", "LEAD SCREW PITCH"};
+    // Config options — Figma: x=80, w=240, h=25, y=65/100/135, Orbitron 8pt right-aligned
+    const char* items[CONFIG_ITEMS] = {"DIRECTION", "LEAD SCREW PITCH", "SERVO RATIO"};
     const int OPT_X = 80, OPT_W = 240, OPT_H = 25;
-    const int OPT_Y[2] = {65, 100};
+    const int OPT_Y[CONFIG_ITEMS] = {65, 100, 135};
 
     tft.setFont(&Orbitron_Medium8pt7b);
-    for(int i = 0; i < 2; i++){
+    for(int i = 0; i < CONFIG_ITEMS; i++){
       bool isSel = (i == sel);
       tft.fillRect(OPT_X, OPT_Y[i], OPT_W, OPT_H, isSel ? C_ACCENT : C_BTN);
       tft.setTextColor(isSel ? C_WHITE : C_MUTED);
@@ -315,47 +405,69 @@ public:
     tft.drawRGBBitmap(262, 182, btn_ok_off, BTN_OK_W, BTN_OK_H);
   }
   
-  void configRatio(uint8_t pitch, int digitSel){
+  // CONF/LEAD SCREW PITCH — X.XXX mm (µm value, 4 digits, point after digit 0)
+  void configPitch(uint16_t pitchUm, int digitSel){
+    drawDigitEditor("< CONF/LEAD SCREW PITCH", PITCH_EDITOR, pitchUm, digitSel);
+  }
+
+  // CONF/SERVO RATIO — XX.X : 1 (×10 value, 3 digits, point after digit 1)
+  void configGear(uint8_t gearX10, int digitSel){
+    drawDigitEditor("< CONF/SERVO RATIO", GEAR_EDITOR, gearX10, digitSel);
+  }
+
+  // Shared numeric editor — same look as the original 2-digit pitch screen:
+  // rounded digit boxes (ON = accent, OFF = btn), Orbitron 24pt digits, stepper arrows
+  // above/below the active box, Back + Ok bottom-right. Geometry comes from digitBoxX().
+  void drawDigitEditor(const char* title, const DigitEditor& ed, uint32_t value, int digitSel){
     tft.fillScreen(C_BG);
 
     // Title — Orbitron 8pt
     tft.setFont(&Orbitron_Medium8pt7b);
     tft.setTextColor(C_WHITE);
     tft.setCursor(28, 33);
-    tft.print("< CONF/LEAD SCREW PITCH");
+    tft.print(title);
     tft.setFont(nullptr);
 
     // Button-Menu — ON (inside config hierarchy)
     tft.drawRGBBitmap(BTN_MENU_X, BTN_MENU_Y, btn_menu_on, BTN_MENU_W, BTN_MENU_H);
 
-    // Digit boxes — centered: x=75 (tens) x=165 (units), y=88, w=80, h=65
-    // Gap between boxes: 10px — total box area: 170px, startX=(320-170)/2=75
-    uint8_t d0 = (pitch / 10) % 10;
-    uint8_t d1 = pitch % 10;
-    const uint8_t digits[2] = {d0, d1};
-    const int OPT_X[2] = {75, 165};
-    const int OPT_Y = 88, OPT_W = 80, OPT_H = 65;
-
     tft.setFont(&Orbitron_Medium24pt7b);
-    for(int i = 0; i < 2; i++){
+
+    // Common baseline for digits, decimal point and suffix (measured on "0")
+    int16_t x1, y1; uint16_t tw, th;
+    tft.getTextBounds("0", 0, 0, &x1, &y1, &tw, &th);
+    const int baseline = DIG_Y + (DIG_H - (int)th) / 2 - y1;
+
+    for(int i = 0; i < ed.digits; i++){
+      int bx = digitBoxX(ed, i);
       bool isSel = (i == digitSel);
-      tft.fillRoundRect(OPT_X[i], OPT_Y, OPT_W, OPT_H, 4, isSel ? C_ACCENT : C_BTN);
+      tft.fillRoundRect(bx, DIG_Y, DIG_W, DIG_H, 4, isSel ? C_ACCENT : C_BTN);
       tft.setTextColor(isSel ? C_WHITE : C_MUTED);
-      char buf[2]; snprintf(buf, sizeof(buf), "%d", digits[i]);
-      int16_t x1, y1; uint16_t tw, th;
+      char buf[2] = { (char)('0' + digitOf(value, i, ed.digits)), 0 };
       tft.getTextBounds(buf, 0, 0, &x1, &y1, &tw, &th);
-      int textX = OPT_X[i] + (OPT_W - (int)tw) / 2 - x1;
-      int textY = OPT_Y + (OPT_H - (int)th) / 2 - y1;
-      tft.setCursor(textX, textY);
+      tft.setCursor(bx + (DIG_W - (int)tw) / 2 - x1, baseline);
       tft.print(buf);
+    }
+
+    // Decimal point — centered in its slot, sitting on the digit baseline
+    int px = digitBoxX(ed, ed.pointAfter) + DIG_W + DIG_GAP + DIG_POINT_W / 2;
+    tft.fillCircle(px, baseline - 3, 3, C_WHITE);
+
+    // Optional suffix (e.g. ":1") — centered in its fixed slot after the last box
+    if(ed.suffix){
+      int sx = digitBoxX(ed, ed.digits - 1) + DIG_W + DIG_GAP;
+      tft.setTextColor(C_WHITE);
+      tft.getTextBounds(ed.suffix, 0, 0, &x1, &y1, &tw, &th);
+      tft.setCursor(sx + (DIG_SUFFIX_W - (int)tw) / 2 - x1, baseline);
+      tft.print(ed.suffix);
     }
     tft.setFont(nullptr);
 
     // Stepper buttons — centered above/below the active digit box only
-    // Up: 8px above box top (y=88-8-30=50), Down: 8px below box bottom (y=88+65+8=161)
-    int stepperX = OPT_X[digitSel] + (OPT_W - BTN_STEPPER_W) / 2;
-    tft.drawRGBBitmap(stepperX, 50, btn_stepper_up_off, BTN_STEPPER_W, BTN_STEPPER_H);
-    tft.drawRGBBitmap(stepperX, 161, btn_stepper_down_off, BTN_STEPPER_W, BTN_STEPPER_H);
+    // Up: 8px above box top (y=46), Down: 8px below box bottom (y=147)
+    int stepperX = digitBoxX(ed, digitSel) + (DIG_W - BTN_STEPPER_W) / 2;
+    tft.drawRGBBitmap(stepperX, DIG_STEP_UP_Y,   btn_stepper_up_off,   BTN_STEPPER_W, BTN_STEPPER_H);
+    tft.drawRGBBitmap(stepperX, DIG_STEP_DOWN_Y, btn_stepper_down_off, BTN_STEPPER_W, BTN_STEPPER_H);
 
     // Buttons — bottom-right (Back=cancel, Ok=confirm digit / save)
     tft.drawRGBBitmap(222, 182, btn_back_off, BTN_BACK_W, BTN_BACK_H);
@@ -765,14 +877,15 @@ public:
 volatile AppState g_servoState    = AppState::SPLASH;
 volatile int      g_avanceSel     = 0;
 volatile int      g_roscaSel      = 0;
-volatile uint8_t  g_leadPitch     = 3;
+volatile uint16_t g_leadPitchUm   = LEADSCREW_UM_DEF;  // lead screw pitch, µm
+volatile uint8_t  g_gearX10       = GEAR_X10_DEF;      // servo:leadscrew reduction ×10
 volatile bool     g_cwDirection   = true;
 volatile bool     g_servoActive   = false;
 volatile bool     g_imperialThread = false;
 
 // ===== Servo control Core1 — private variables =====
 static int32_t servoLastE_c1       = 0;
-static int32_t servoAccumulator_c1 = 0;
+static int64_t servoAccumulator_c1 = 0;  // 64-bit: absDiff × num can exceed int32 at high RPM
 
 void IRAM_ATTR updateServoCore1() {
   // Direct read of volatile variables — safe for types <= 32 bits on ESP32
@@ -784,29 +897,47 @@ void IRAM_ATTR updateServoCore1() {
     return;
   }
 
-  AppState st    = g_servoState;
-  int      avSel = g_avanceSel;
-  int      roSel = g_roscaSel;
-  uint8_t  pitch = g_leadPitch;
-  bool     cw    = g_cwDirection;
+  AppState st      = g_servoState;
+  int      avSel   = g_avanceSel;
+  int      roSel   = g_roscaSel;
+  uint16_t pitchUm = g_leadPitchUm;
+  uint8_t  gearX10 = g_gearX10;
+  bool     imp     = g_imperialThread;
+  bool     cw      = g_cwDirection;
 
   int32_t cur  = encCount;
   int32_t diff = cur - servoLastE_c1;
   if (diff == 0) return;
   servoLastE_c1 = cur;
 
-  float F = (st == AppState::AVANCE_MODE) ? avances[avSel]
-            : (g_imperialThread ? roscas_imperial[roSel] : roscas[roSel]);
-  int32_t num = (int32_t)(F * 100.0f + 0.5f);
-  int32_t den = (int32_t)pitch * 100;
-  if (den == 0) return;
+  // Pulses per encoder count = desiredPitch × gear / leadScrewPitch, as an exact integer fraction
+  // (1 count = 1 pulse at 1:1 when desiredPitch == leadScrewPitch, as before).
+  //   metric/feed: (P_um / 1000) × (G10 / 10) / (L_um / 1000) = P_um × G10      / (10 × L_um)
+  //   imperial:    (25.4 / TPI)  × (G10 / 10) / (L_um / 1000) = 25400 × G10     / (TPI10 × L_um)
+  // Max num 2 540 000, max den 5 599 440 — exact, no float rounding, no drift.
+  int64_t num, den;
+  if (st == AppState::AVANCE_MODE) {
+    if (avSel < 0 || avSel >= NUM_AV) return;
+    num = (int64_t)avances_um[avSel] * gearX10;
+    den = 10LL * pitchUm;
+  } else if (imp) {
+    if (roSel < 0 || roSel >= NUM_ROS_IMP) return;
+    num = 25400LL * gearX10;
+    den = (int64_t)tpi_x10[roSel] * pitchUm;
+  } else {
+    if (roSel < 0 || roSel >= NUM_ROS) return;
+    num = (int64_t)roscas_um[roSel] * gearX10;
+    den = 10LL * pitchUm;
+  }
+  if (den <= 0 || num <= 0) return;
 
   bool    encForward = (diff > 0);
   int32_t absDiff    = abs(diff);
 
-  servoAccumulator_c1 += absDiff * num;
-  int32_t pulsesToSend = servoAccumulator_c1 / den;
-  servoAccumulator_c1 -= pulsesToSend * den;
+  // Bresenham accumulator — remainder carried forward, so error never exceeds 1 pulse
+  servoAccumulator_c1 += (int64_t)absDiff * num;
+  int32_t pulsesToSend = (int32_t)(servoAccumulator_c1 / den);
+  servoAccumulator_c1 -= (int64_t)pulsesToSend * den;
 
   if (pulsesToSend <= 0) return;
 
@@ -829,7 +960,9 @@ private:
   Button bUp, bDown, bSel, bBack;
   AppState state;
   AppState prevState;
-  int menuSel, configMenuSel, ratioDigitSel, avanceSel, roscaSel, roscaPage, threadUnitSel;
+  int menuSel, configMenuSel, digitSel, avanceSel, roscaSel, roscaPage, threadUnitSel;
+  uint16_t editPitchUm;   // working copy while in CONFIG_PITCH (Back discards it)
+  uint8_t  editGearX10;   // working copy while in CONFIG_GEAR
   int menuOverlaySel;
   float ang, lastAng;
   uint32_t tRPM, tANG, splashStart, lastTouchTime;
@@ -841,14 +974,16 @@ public:
   : tft(TFT_CS, TFT_DC, TFT_RST), disp(tft),
     bUp(BTN_UP), bDown(BTN_DOWN), bSel(BTN_SELECT), bBack(BTN_BACK),
     state(AppState::SPLASH), prevState(AppState::MAIN_MENU),
-    menuSel(0), configMenuSel(0), ratioDigitSel(0),
-    avanceSel(0), roscaSel(0), roscaPage(0), threadUnitSel(0), menuOverlaySel(0),
+    menuSel(0), configMenuSel(0), digitSel(0),
+    avanceSel(0), roscaSel(0), roscaPage(0), threadUnitSel(0),
+    editPitchUm(LEADSCREW_UM_DEF), editGearX10(GEAR_X10_DEF), menuOverlaySel(0),
     ang(0.0f), lastAng(-1000.0f),
     tRPM(0), tANG(0), splashStart(0), lastTouchTime(0), lastRPM(0) {}
 
   void begin(){
     EEPROM.begin(512);
     config.load();
+    pushMotionConfig();
     disp.begin();
     tft.invertDisplay(!config.darkMode);
     disp.drawSplash();
@@ -919,16 +1054,62 @@ private:
     ang = rel;
   }
 
-  uint8_t getDigit(uint8_t num, int pos){
-    if(pos == 0) return (num / 10) % 10;
-    return num % 10;
+  // ===== Numeric config editors (shared by buttons and touch) =====
+  void openPitchEditor(){
+    editPitchUm = config.leadScrewUm;
+    digitSel = 0;
+    state = AppState::CONFIG_PITCH;
+    disp.configPitch(editPitchUm, digitSel);
   }
 
-  void setDigit(uint8_t& num, int pos, uint8_t val){
-    if(pos == 0) num = (num % 10) + val * 10;
-    else num = (num / 10) * 10 + val;
-    if(num < 1) num = 1;
-    if(num > 10) num = 10;
+  void openGearEditor(){
+    editGearX10 = config.gearX10;
+    digitSel = 0;
+    state = AppState::CONFIG_GEAR;
+    disp.configGear(editGearX10, digitSel);
+  }
+
+  void redrawEditor(){
+    if(state == AppState::CONFIG_PITCH) disp.configPitch(editPitchUm, digitSel);
+    else                                disp.configGear(editGearX10, digitSel);
+  }
+
+  void editorStep(int delta){
+    if(state == AppState::CONFIG_PITCH)
+      editPitchUm = stepDigit(PITCH_EDITOR, editPitchUm, digitSel, delta);
+    else
+      editGearX10 = stepDigit(GEAR_EDITOR, editGearX10, digitSel, delta);
+    redrawEditor();
+  }
+
+  // Ok / SELECT: next digit, or save + push to Core1 after the last one
+  void editorConfirm(){
+    const DigitEditor& ed = (state == AppState::CONFIG_PITCH) ? PITCH_EDITOR : GEAR_EDITOR;
+    digitSel++;
+    if(digitSel < ed.digits){ redrawEditor(); return; }
+    if(state == AppState::CONFIG_PITCH){
+      config.leadScrewUm = editPitchUm;
+      g_leadPitchUm      = editPitchUm;
+    } else {
+      config.gearX10 = editGearX10;
+      g_gearX10      = editGearX10;
+    }
+    config.save();
+    state = AppState::CONFIG_MENU;
+    disp.configMenu(configMenuSel);
+  }
+
+  // Back: discard the working copy
+  void editorCancel(){
+    state = AppState::CONFIG_MENU;
+    disp.configMenu(configMenuSel);
+  }
+
+  // Copies all motion settings to Core1 before activating the servo
+  void pushMotionConfig(){
+    g_leadPitchUm = config.leadScrewUm;
+    g_gearX10     = config.gearX10;
+    g_cwDirection = config.cwDirection;
   }
 
   void handleButtons(){
@@ -1017,22 +1198,22 @@ private:
     else if(state==AppState::CONFIG_MENU){
       if(bUp.read()==ButtonEvent::PRESSED){
         configMenuSel--;
-        if(configMenuSel < 0) configMenuSel = 1;
+        if(configMenuSel < 0) configMenuSel = CONFIG_ITEMS - 1;
         disp.configMenu(configMenuSel);
       }
       if(bDown.read()==ButtonEvent::PRESSED){
         configMenuSel++;
-        if(configMenuSel > 1) configMenuSel = 0;
+        if(configMenuSel >= CONFIG_ITEMS) configMenuSel = 0;
         disp.configMenu(configMenuSel);
       }
       if(bSel.read()==ButtonEvent::PRESSED){
         if(configMenuSel == 0){
           state = AppState::CONFIG_DIRECTION;
           disp.configDirection(config.cwDirection);
+        } else if(configMenuSel == 1){
+          openPitchEditor();
         } else {
-          state = AppState::CONFIG_RATIO;
-          ratioDigitSel = 0;
-          disp.configRatio(config.leadScrewPitch, ratioDigitSel);
+          openGearEditor();
         }
       }
     }
@@ -1048,31 +1229,10 @@ private:
         disp.configMenu(configMenuSel);
       }
     }
-    else if(state==AppState::CONFIG_RATIO){
-      if(bSel.read()==ButtonEvent::PRESSED){
-        ratioDigitSel++;
-        if(ratioDigitSel > 1){
-          config.save();
-          g_leadPitch = config.leadScrewPitch;
-          state = AppState::CONFIG_MENU;
-          disp.configMenu(configMenuSel);
-        } else {
-          disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-        }
-      }
-      if(bUp.read()==ButtonEvent::PRESSED){
-        uint8_t d = getDigit(config.leadScrewPitch, ratioDigitSel);
-        d++;
-        if(d > 9) d = 0;
-        setDigit(config.leadScrewPitch, ratioDigitSel, d);
-        disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-      }
-      if(bDown.read()==ButtonEvent::PRESSED){
-        uint8_t d = getDigit(config.leadScrewPitch, ratioDigitSel);
-        if(d == 0) d = 9; else d--;
-        setDigit(config.leadScrewPitch, ratioDigitSel, d);
-        disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-      }
+    else if(state==AppState::CONFIG_PITCH || state==AppState::CONFIG_GEAR){
+      if(bSel.read()==ButtonEvent::PRESSED)  editorConfirm();
+      else if(bUp.read()==ButtonEvent::PRESSED)   editorStep(+1);
+      else if(bDown.read()==ButtonEvent::PRESSED) editorStep(-1);
     }
     else if(state==AppState::AVANCE_SELECT){
       if(bUp.read()==ButtonEvent::PRESSED){
@@ -1090,8 +1250,7 @@ private:
         g_servoState  = AppState::AVANCE_MODE;
         g_avanceSel   = avanceSel;
         g_roscaSel    = roscaSel;
-        g_leadPitch   = config.leadScrewPitch;
-        g_cwDirection = config.cwDirection;
+        pushMotionConfig();
         g_servoActive = true;
         disp.modeScreen("< FEED MODE", avances[avanceSel], "mm");
       }
@@ -1127,14 +1286,12 @@ private:
         disp.drawRoscaPage(roscaPage, roscaSel, imp);
       }
       if(bSel.read()==ButtonEvent::PRESSED){
-        float pitchVal = imp ? roscas_imperial[roscaSel] : roscas[roscaSel];
         float dispVal  = imp ? tpi_vals[roscaSel]        : roscas[roscaSel];
         state            = AppState::ROSCADO_MODE;
         g_servoState     = AppState::ROSCADO_MODE;
         g_avanceSel      = avanceSel;
         g_roscaSel       = roscaSel;
-        g_leadPitch      = config.leadScrewPitch;
-        g_cwDirection    = config.cwDirection;
+        pushMotionConfig();
         g_imperialThread = imp;
         g_servoActive    = true;
         disp.modeScreen("< THREAD MODE", dispVal, imp ? "TPI" : "Pitch");
@@ -1169,7 +1326,10 @@ private:
           disp.drawThreadUnitSwitch(threadUnitSel);
         }
       }
-      else if(state==AppState::CONFIG_DIRECTION || state==AppState::CONFIG_RATIO){
+      else if(state==AppState::CONFIG_PITCH || state==AppState::CONFIG_GEAR){
+        editorCancel();
+      }
+      else if(state==AppState::CONFIG_DIRECTION){
         state = AppState::CONFIG_MENU;
         disp.configMenu(configMenuSel);
       }
@@ -1334,8 +1494,7 @@ private:
         g_servoState  = AppState::AVANCE_MODE;
         g_avanceSel   = avanceSel;
         g_roscaSel    = roscaSel;
-        g_leadPitch   = config.leadScrewPitch;
-        g_cwDirection = config.cwDirection;
+        pushMotionConfig();
         g_servoActive = true;
         disp.modeScreen("< FEED MODE", avances[avanceSel], "mm");
         return;
@@ -1389,8 +1548,7 @@ private:
         g_servoState     = AppState::ROSCADO_MODE;
         g_avanceSel      = avanceSel;
         g_roscaSel       = roscaSel;
-        g_leadPitch      = config.leadScrewPitch;
-        g_cwDirection    = config.cwDirection;
+        pushMotionConfig();
         g_imperialThread = imp;
         g_servoActive    = true;
         disp.modeScreen("< THREAD MODE", dispVal, imp ? "TPI" : "Pitch");
@@ -1442,7 +1600,7 @@ private:
 
     // --- CONFIG MENU ---
     if(state == AppState::CONFIG_MENU){
-      // Options: DIRECTION / LEAD SCREW PITCH — x=80, y=65/100, w=240, h=25
+      // Options: DIRECTION / LEAD SCREW PITCH / SERVO RATIO — x=80, y=65/100/135, w=240, h=25
       if(hitRect(x, y, 80, 65, 240, 25)){
         configMenuSel = 0;
         state = AppState::CONFIG_DIRECTION;
@@ -1451,9 +1609,12 @@ private:
       }
       if(hitRect(x, y, 80, 100, 240, 25)){
         configMenuSel = 1;
-        state = AppState::CONFIG_RATIO;
-        ratioDigitSel = 0;
-        disp.configRatio(config.leadScrewPitch, ratioDigitSel);
+        openPitchEditor();
+        return;
+      }
+      if(hitRect(x, y, 80, 135, 240, 25)){
+        configMenuSel = 2;
+        openGearEditor();
         return;
       }
       // btn_back (262, 182) → return to MENU_OVERLAY
@@ -1496,57 +1657,36 @@ private:
       return;
     }
 
-    // --- CONFIG RATIO ---
-    if(state == AppState::CONFIG_RATIO){
-      // Digit box tens: x=75, y=88, w=80, h=65 → select digit 0
-      if(hitRect(x, y, 75, 88, 80, 65)){
-        ratioDigitSel = 0;
-        disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-        return;
-      }
-      // Digit box units: x=165, y=88, w=80, h=65 → select digit 1
-      if(hitRect(x, y, 165, 88, 80, 65)){
-        ratioDigitSel = 1;
-        disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-        return;
-      }
-      // Stepper up arrow (above active digit, y~50, 30×30)
-      {
-        int stepX = (ratioDigitSel == 0) ? 75 + (80 - BTN_STEPPER_W) / 2
-                                         : 165 + (80 - BTN_STEPPER_W) / 2;
-        if(hitRect(x, y, stepX - 4, 46, 38, 38)){
-          uint8_t d = getDigit(config.leadScrewPitch, ratioDigitSel);
-          d++; if(d > 9) d = 0;
-          setDigit(config.leadScrewPitch, ratioDigitSel, d);
-          disp.configRatio(config.leadScrewPitch, ratioDigitSel);
+    // --- CONFIG PITCH / CONFIG GEAR (shared digit editor) ---
+    if(state == AppState::CONFIG_PITCH || state == AppState::CONFIG_GEAR){
+      const DigitEditor& ed = (state == AppState::CONFIG_PITCH) ? PITCH_EDITOR : GEAR_EDITOR;
+      // Digit boxes (geometry from digitBoxX, y=84, 50×55) → select that digit
+      for(int i = 0; i < ed.digits; i++){
+        if(hitRect(x, y, digitBoxX(ed, i), DIG_Y, DIG_W, DIG_H)){
+          digitSel = i;
+          redrawEditor();
           return;
         }
-        // Stepper down arrow (below active digit, y~161, 30×30)
-        if(hitRect(x, y, stepX - 4, 157, 38, 38)){
-          uint8_t d = getDigit(config.leadScrewPitch, ratioDigitSel);
-          if(d == 0) d = 9; else d--;
-          setDigit(config.leadScrewPitch, ratioDigitSel, d);
-          disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-          return;
-        }
+      }
+      // Stepper arrows above/below the active digit (30×30, 4px touch margin;
+      // down zone stops at y=177 so it never overlaps the Back/Ok zones that start at 178)
+      int stepX = digitBoxX(ed, digitSel) + (DIG_W - BTN_STEPPER_W) / 2;
+      if(hitRect(x, y, stepX - 4, DIG_STEP_UP_Y - 4, 38, 38)){
+        editorStep(+1);
+        return;
+      }
+      if(hitRect(x, y, stepX - 4, DIG_STEP_DOWN_Y - 4, 38, 34)){
+        editorStep(-1);
+        return;
       }
       // btn_ok (262, 182) → advance digit or save
       if(hitRect(x, y, 258, 178, 38, 38)){
-        ratioDigitSel++;
-        if(ratioDigitSel > 1){
-          config.save();
-          g_leadPitch = config.leadScrewPitch;
-          state = AppState::CONFIG_MENU;
-          disp.configMenu(configMenuSel);
-        } else {
-          disp.configRatio(config.leadScrewPitch, ratioDigitSel);
-        }
+        editorConfirm();
         return;
       }
       // btn_back (222, 182) → cancel and return to CONFIG_MENU
       if(hitRect(x, y, 218, 178, 38, 38)){
-        state = AppState::CONFIG_MENU;
-        disp.configMenu(configMenuSel);
+        editorCancel();
         return;
       }
       return;
